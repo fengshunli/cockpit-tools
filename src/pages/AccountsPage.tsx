@@ -1369,6 +1369,10 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
       oauthAttemptRef.current = null
       const rawError = String(error)
       const reason = rawError.replace(/^Error:\s*/, '')
+      // Refresh a consumed callback URL, including the copy-link retry path.
+      setOauthUrl('')
+      setOauthUrlCopied(false)
+      setOauthCallbackInput('')
       setAddStatus('error')
       setAddMessage(t('accounts.oauth.failed', {
         error: reason.startsWith('AUTHORIZATION_BROWSER_') ? t(browserErrorKey(reason)) : rawError,

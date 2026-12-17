@@ -121,6 +121,42 @@ pub fn get_auth_url(redirect_uri: &str, state: Option<&str>) -> String {
     url.to_string()
 }
 
+// Only retry when the connection failed before sending a one-time code.
+// A lost response can mean Google already redeemed it. Userinfo is a safe GET.
+async fn send_login_request(
+    request: reqwest::RequestBuilder,
+    stage: &'static str,
+    read_only: bool,
+) -> Result<reqwest::Response, String> {
+    let retry = request.try_clone();
+    let response = match request.send().await {
+        Err(error)
+            if error.is_connect() || (read_only && (error.is_timeout() || error.is_request())) =>
+        {
+            if let Some(retry) = retry {
+                crate::modules::logger::log_warn(&format!("{stage}连接异常，稍后重试一次"));
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                retry.send().await
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    };
+    response.map_err(|error| {
+        let reason = if error.is_timeout() {
+            "请求超时"
+        } else if error.is_connect() {
+            "无法建立连接，请检查网络和代理设置"
+        } else {
+            "网络请求中断"
+        };
+        let message = format!("{stage}失败：{reason}。请重新开始 OAuth 授权。");
+        crate::modules::logger::log_error(&message);
+        message
+    })
+}
+
 /// 使用 Authorization Code 交换 Token
 pub async fn exchange_code(code: &str, redirect_uri: &str) -> Result<TokenResponse, String> {
     crate::modules::logger::log_info(&format!("开始 Token 交换, redirect_uri: {}", redirect_uri));
@@ -135,17 +171,15 @@ pub async fn exchange_code(code: &str, redirect_uri: &str) -> Result<TokenRespon
         ("grant_type", "authorization_code"),
     ];
 
-    let response = client
-        .post(TOKEN_URL)
-        .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| {
-            let msg = format!("Token 交换请求失败: {}", e);
-            crate::modules::logger::log_error(&msg);
-            msg
-        })?;
+    let response = send_login_request(
+        client
+            .post(TOKEN_URL)
+            .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
+            .form(&params),
+        "Google Token 交换",
+        false,
+    )
+    .await?;
 
     let status = response.status();
     crate::modules::logger::log_info(&format!("Token 交换响应状态: {}", status));
@@ -203,7 +237,8 @@ pub async fn refresh_access_token_with_client_and_proxy(
     oauth_client_key: Option<&str>,
     egress_proxy_url: Option<&str>,
 ) -> Result<TokenResponse, String> {
-    let client = crate::utils::http::create_platform_client_with_proxy("antigravity", 15, egress_proxy_url)?;
+    let client =
+        crate::utils::http::create_platform_client_with_proxy("antigravity", 15, egress_proxy_url)?;
     refresh_access_token_at(&client, TOKEN_URL, refresh_token, oauth_client_key).await
 }
 
@@ -285,12 +320,12 @@ async fn refresh_access_token_at(
 pub async fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
     let client = crate::utils::http::create_platform_client_with_proxy("antigravity", 15, None)?;
 
-    let response = client
-        .get(USERINFO_URL)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| format!("用户信息请求失败: {}", e))?;
+    let response = send_login_request(
+        client.get(USERINFO_URL).bearer_auth(access_token),
+        "获取 Google 用户信息",
+        true,
+    )
+    .await?;
 
     if response.status().is_success() {
         response
@@ -298,8 +333,10 @@ pub async fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
             .await
             .map_err(|e| format!("用户信息解析失败: {}", e))
     } else {
-        let error_text = response.text().await.unwrap_or_default();
-        Err(format!("获取用户信息失败: {}", error_text))
+        Err(format!(
+            "获取 Google 用户信息失败 (HTTP {})",
+            response.status()
+        ))
     }
 }
 
@@ -435,4 +472,57 @@ fn build_refreshed_token(
 
 fn token_needs_refresh(expiry_timestamp: i64, now: i64) -> bool {
     expiry_timestamp <= now + TOKEN_REFRESH_SKEW_SECONDS
+}
+
+#[cfg(test)]
+mod antigravity_oauth_transport_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
+
+    async fn transport_case(read_only: bool, reply: bool) -> (bool, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut count = 0;
+            while count < 2 {
+                let Ok(Ok((mut socket, _))) =
+                    timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                let mut buffer = [0; 1024];
+                socket.read_exact(&mut buffer[..3]).await.unwrap();
+                count += 1;
+                if reply || count == 2 {
+                    socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+            }
+            count
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = if read_only {
+            client.get(url)
+        } else {
+            client.post(url)
+        };
+        let response = send_login_request(request, "test", read_only).await;
+        (response.is_ok(), server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn never_replays_code_after_response_loss() {
+        assert_eq!(transport_case(false, false).await, (false, 1));
+    }
+
+    #[tokio::test]
+    async fn retries_user_info_read_once_after_disconnect() {
+        assert_eq!(transport_case(true, false).await, (true, 2));
+    }
+
+    #[tokio::test]
+    async fn never_retries_http_rejection() {
+        assert_eq!(transport_case(false, true).await, (true, 1));
+    }
 }
